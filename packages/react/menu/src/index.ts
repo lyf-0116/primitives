@@ -38,6 +38,7 @@ export {
 } from './menu.js';
 export type {
   MenuProps,
+  MenuKeyboardConfig,
   MenuAnchorProps,
   MenuPortalProps,
   MenuContentProps,

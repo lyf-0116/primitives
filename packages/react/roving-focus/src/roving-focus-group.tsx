@@ -62,6 +62,12 @@ interface RovingFocusGroupOptions {
    * @defaultValue false
    */
   loop?: boolean | undefined;
+  /**
+   * Key bindings resolved into focus intents. Defaults to the standard arrow,
+   * Home and End keys. Composite components (such as `Menu`) project their own
+   * single key table here so navigation and action keys share one config.
+   */
+  keyMap?: RovingFocusKeyMap | undefined;
 }
 
 type RovingContextValue = RovingFocusGroupOptions & {
@@ -118,6 +124,7 @@ const RovingFocusGroupImpl = /* @__PURE__ */ React.forwardRef<
     orientation,
     loop = false,
     dir,
+    keyMap,
     currentTabStopId: currentTabStopIdProp,
     defaultCurrentTabStopId,
     onCurrentTabStopIdChange,
@@ -154,6 +161,7 @@ const RovingFocusGroupImpl = /* @__PURE__ */ React.forwardRef<
       orientation={orientation}
       dir={direction}
       loop={loop}
+      keyMap={keyMap}
       currentTabStopId={currentTabStopId}
       onItemFocus={React.useCallback(
         (tabStopId) => setCurrentTabStopId(tabStopId),
@@ -312,7 +320,18 @@ const RovingFocusGroupItem = /* @__PURE__ */ React.forwardRef<
 
             if (event.target !== event.currentTarget) return;
 
-            const focusIntent = getFocusIntent(event, context.orientation, context.dir);
+            // Another handler composed on the same node (for example a menu's
+            // submenu trigger handling its expand key) may have already dealt
+            // with the key and called `preventDefault`. The key then belongs to
+            // that action, so roving focus yields instead of moving the item.
+            if (event.defaultPrevented) return;
+
+            const focusIntent = getFocusIntent(
+              event,
+              context.orientation,
+              context.dir,
+              context.keyMap,
+            );
 
             if (focusIntent !== undefined) {
               if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
@@ -348,17 +367,6 @@ const RovingFocusGroupItem = /* @__PURE__ */ React.forwardRef<
 
 /* -----------------------------------------------------------------------------------------------*/
 
-const MAP_KEY_TO_FOCUS_INTENT: Record<string, FocusIntent> = {
-  ArrowLeft: 'prev',
-  ArrowUp: 'prev',
-  ArrowRight: 'next',
-  ArrowDown: 'next',
-  PageUp: 'first',
-  Home: 'first',
-  PageDown: 'last',
-  End: 'last',
-};
-
 function getDirectionAwareKey(key: string, dir?: Direction) {
   if (dir !== Direction.RTL) return key;
   return key === 'ArrowLeft' ? 'ArrowRight' : key === 'ArrowRight' ? 'ArrowLeft' : key;
@@ -366,15 +374,53 @@ function getDirectionAwareKey(key: string, dir?: Direction) {
 
 type FocusIntent = 'first' | 'last' | 'prev' | 'next';
 
-function getFocusIntent(event: React.KeyboardEvent, orientation?: Orientation, dir?: Direction) {
+/**
+ * Key bindings for roving focus navigation, grouped by the axis they move
+ * along. Grouping by axis lets orientation filtering resolve intents from the
+ * mapped binding instead of hard-coding arrow key names: a vertical group only
+ * consults `vertical` (plus `first`/`last`), so custom vertical keys such as
+ * `j`/`k` navigate and the horizontal arrow bindings are ignored by intent.
+ */
+export interface RovingFocusKeyMap {
+  vertical: {
+    prev: readonly string[];
+    next: readonly string[];
+  };
+  horizontal: {
+    prev: readonly string[];
+    next: readonly string[];
+  };
+  first: readonly string[];
+  last: readonly string[];
+}
+
+export const DEFAULT_ROVING_FOCUS_KEY_MAP: RovingFocusKeyMap = {
+  vertical: {
+    prev: ['ArrowUp'],
+    next: ['ArrowDown'],
+  },
+  horizontal: {
+    prev: ['ArrowLeft'],
+    next: ['ArrowRight'],
+  },
+  first: ['Home', 'PageUp'],
+  last: ['End', 'PageDown'],
+};
+
+function getFocusIntent(
+  event: React.KeyboardEvent,
+  orientation?: Orientation,
+  dir?: Direction,
+  keyMap: RovingFocusKeyMap = DEFAULT_ROVING_FOCUS_KEY_MAP,
+): FocusIntent | undefined {
   const key = getDirectionAwareKey(event.key, dir);
-  if (orientation === Orientation.Vertical && ['ArrowLeft', 'ArrowRight'].includes(key)) {
-    return undefined;
-  }
-  if (orientation === Orientation.Horizontal && ['ArrowUp', 'ArrowDown'].includes(key)) {
-    return undefined;
-  }
-  return MAP_KEY_TO_FOCUS_INTENT[key];
+  const axisBindings = orientation === Orientation.Horizontal ? keyMap.horizontal : keyMap.vertical;
+
+  if (axisBindings.prev.includes(key)) return 'prev';
+  if (axisBindings.next.includes(key)) return 'next';
+  if (keyMap.first.includes(key)) return 'first';
+  if (keyMap.last.includes(key)) return 'last';
+  return undefined;
 }
 
 function focusFirst(candidates: HTMLElement[], preventScroll = false) {

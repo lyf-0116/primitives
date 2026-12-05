@@ -1,4 +1,5 @@
 'use client';
+export type { MenuKeyboardConfig } from '@radix-ui/react-menu';
 export {
   createDropdownMenuScope,
   //

@@ -32,6 +32,7 @@
     "clean": "rm -rf dist",
     "reset": "rm -rf dist node_modules",
     "types:check:pkg": "tsc --noEmit",
+    "types:check:test": "tsc --noEmit -p tsconfig.test.json",
     "build": "radix-build"
   },
   "dependencies": {

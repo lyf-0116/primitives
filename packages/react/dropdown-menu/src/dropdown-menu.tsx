@@ -50,6 +50,12 @@ interface DropdownMenuProps {
   defaultOpen?: boolean | undefined;
   onOpenChange?: { bivarianceHack(open: boolean): void }['bivarianceHack'] | undefined;
   modal?: boolean | undefined;
+  /**
+   * Single key/timing configuration shared with the underlying `Menu.Root`,
+   * including its submenus. See `MenuKeyboardConfig` for the available
+   * platform key remaps and hover delays.
+   */
+  keyboard?: MenuPrimitive.MenuKeyboardConfig | undefined;
 }
 
 const DropdownMenu: React.FC<DropdownMenuProps> = (props: ScopedProps<DropdownMenuProps>) => {
@@ -61,6 +67,7 @@ const DropdownMenu: React.FC<DropdownMenuProps> = (props: ScopedProps<DropdownMe
     defaultOpen,
     onOpenChange,
     modal = true,
+    keyboard,
   } = props;
   const menuScope = useMenuScope(__scopeDropdownMenu);
   const triggerRef = React.useRef<HTMLButtonElement>(null);
@@ -82,7 +89,14 @@ const DropdownMenu: React.FC<DropdownMenuProps> = (props: ScopedProps<DropdownMe
       onOpenToggle={React.useCallback(() => setOpen((prevOpen) => !prevOpen), [setOpen])}
       modal={modal}
     >
-      <MenuPrimitive.Root {...menuScope} open={open} onOpenChange={setOpen} dir={dir} modal={modal}>
+      <MenuPrimitive.Root
+        {...menuScope}
+        open={open}
+        onOpenChange={setOpen}
+        dir={dir}
+        modal={modal}
+        keyboard={keyboard}
+      >
         {children}
       </MenuPrimitive.Root>
     </DropdownMenuProvider>

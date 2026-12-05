@@ -19,7 +19,11 @@ import { Portal as PortalPrimitive } from '@radix-ui/react-portal';
 import { Presence } from '@radix-ui/react-presence';
 import { Primitive, dispatchDiscreteCustomEvent } from '@radix-ui/react-primitive';
 import * as RovingFocusGroup from '@radix-ui/react-roving-focus';
-import { createRovingFocusGroupScope } from '@radix-ui/react-roving-focus';
+import {
+  createRovingFocusGroupScope,
+  DEFAULT_ROVING_FOCUS_KEY_MAP,
+} from '@radix-ui/react-roving-focus';
+import type { RovingFocusKeyMap } from '@radix-ui/react-roving-focus';
 import { createSlot } from '@radix-ui/react-slot';
 import { useCallbackRef } from '@radix-ui/react-use-callback-ref';
 import { hideOthers } from '@radix-ui/primitive';
@@ -34,18 +38,125 @@ const Direction = {
 
 type Direction = (typeof Direction)[keyof typeof Direction];
 
-const SELECTION_KEYS = ['Enter', ' '];
-const FIRST_KEYS = ['ArrowDown', 'PageUp', 'Home'];
-const LAST_KEYS = ['ArrowUp', 'PageDown', 'End'];
-const FIRST_LAST_KEYS = [...FIRST_KEYS, ...LAST_KEYS];
-const SUB_OPEN_KEYS: Record<Direction, string[]> = {
-  ltr: [...SELECTION_KEYS, 'ArrowRight'],
-  rtl: [...SELECTION_KEYS, 'ArrowLeft'],
-};
-const SUB_CLOSE_KEYS: Record<Direction, string[]> = {
-  ltr: ['ArrowLeft'],
-  rtl: ['ArrowRight'],
-};
+type KeyBinding = string | readonly string[];
+
+/**
+ * The single key and timing configuration for a menu tree. Every key handler
+ * in the menu (item selection, submenu open/close and the projected roving
+ * focus map) and every hover timer reads the resolved config provided by
+ * `Menu.Root`, so a platform keymap (eg. `j` for next item, `l` to expand a
+ * submenu) and the hover delays are configured in one place.
+ *
+ * Providing a binding replaces the built-in default for that action; omit a
+ * field to keep the standard Radix binding (arrow keys, Enter and Space).
+ * Timing values are milliseconds.
+ */
+export interface MenuKeyboardConfig {
+  /** Keys that move focus to the next item in the vertical menu. */
+  nextKeys?: KeyBinding | undefined;
+  /** Keys that move focus to the previous item in the vertical menu. */
+  prevKeys?: KeyBinding | undefined;
+  /** Keys that move focus to the first item. */
+  firstKeys?: KeyBinding | undefined;
+  /** Keys that move focus to the last item. */
+  lastKeys?: KeyBinding | undefined;
+  /** Keys that activate the focused menu item. */
+  selectKeys?: KeyBinding | undefined;
+  /** Keys that open a submenu from its trigger. */
+  openSubmenuKeys?: KeyBinding | undefined;
+  /** Keys that close an open submenu and return focus to its trigger. */
+  closeSubmenuKeys?: KeyBinding | undefined;
+  /**
+   * Hover dwell before a pointer-hovered submenu opens.
+   * @defaultValue 100
+   */
+  hoverOpenDelay?: number | undefined;
+  /**
+   * Grace period for pointer travel between a trigger and its submenu. When a
+   * hover-open is still pending on leave, the effective revocation window is
+   * constrained to be at least `hoverOpenDelay` so a long open wait is not
+   * cancelled by a shorter grace.
+   * @defaultValue 300
+   */
+  pointerGraceDelay?: number | undefined;
+}
+
+interface ResolvedMenuKeyboardConfig {
+  nextKeys: string[];
+  prevKeys: string[];
+  firstKeys: string[];
+  lastKeys: string[];
+  selectKeys: string[];
+  openSubmenuKeys: string[];
+  closeSubmenuKeys: string[];
+  hoverOpenDelay: number;
+  pointerGraceDelay: number;
+}
+
+const DEFAULT_HOVER_OPEN_DELAY = 100;
+const DEFAULT_POINTER_GRACE_DELAY = 300;
+/** Predicted corridor width (px) used for diagonal moves before a submenu mounts. */
+const PREDICTED_SUBMENU_CORRIDOR_WIDTH = 240;
+
+function normalizeKeyBinding(binding: KeyBinding | undefined, fallback: readonly string[]) {
+  if (binding === undefined) return [...fallback];
+  const keys = Array.isArray(binding) ? [...binding] : [binding];
+  return keys.filter((key) => key !== '');
+}
+
+function normalizeDelay(value: number | undefined, fallback: number) {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function resolveMenuKeyboardConfig(
+  config: MenuKeyboardConfig | undefined,
+  dir: Direction,
+): ResolvedMenuKeyboardConfig {
+  return {
+    nextKeys: normalizeKeyBinding(config?.nextKeys, ['ArrowDown']),
+    prevKeys: normalizeKeyBinding(config?.prevKeys, ['ArrowUp']),
+    firstKeys: normalizeKeyBinding(config?.firstKeys, ['Home', 'PageUp']),
+    lastKeys: normalizeKeyBinding(config?.lastKeys, ['End', 'PageDown']),
+    selectKeys: normalizeKeyBinding(config?.selectKeys, ['Enter', ' ']),
+    openSubmenuKeys: normalizeKeyBinding(
+      config?.openSubmenuKeys,
+      dir === Direction.RTL ? ['Enter', ' ', 'ArrowLeft'] : ['Enter', ' ', 'ArrowRight'],
+    ),
+    closeSubmenuKeys: normalizeKeyBinding(
+      config?.closeSubmenuKeys,
+      dir === Direction.RTL ? ['ArrowRight'] : ['ArrowLeft'],
+    ),
+    hoverOpenDelay: normalizeDelay(config?.hoverOpenDelay, DEFAULT_HOVER_OPEN_DELAY),
+    pointerGraceDelay: normalizeDelay(config?.pointerGraceDelay, DEFAULT_POINTER_GRACE_DELAY),
+  };
+}
+
+function isBoundMenuKey(key: string, config: ResolvedMenuKeyboardConfig) {
+  return [
+    ...config.nextKeys,
+    ...config.prevKeys,
+    ...config.firstKeys,
+    ...config.lastKeys,
+    ...config.selectKeys,
+    ...config.openSubmenuKeys,
+    ...config.closeSubmenuKeys,
+  ].includes(key);
+}
+
+function toRovingFocusKeyMap(config: ResolvedMenuKeyboardConfig): RovingFocusKeyMap {
+  return {
+    // Menus are always vertical groups; the platform bindings (eg. `j`/`k`)
+    // are projected onto the vertical axis so orientation filtering resolves
+    // them by mapped intent rather than by arrow key names.
+    vertical: { prev: config.prevKeys, next: config.nextKeys },
+    horizontal: {
+      prev: DEFAULT_ROVING_FOCUS_KEY_MAP.horizontal.prev,
+      next: DEFAULT_ROVING_FOCUS_KEY_MAP.horizontal.next,
+    },
+    first: config.firstKeys,
+    last: config.lastKeys,
+  };
+}
 
 /* -------------------------------------------------------------------------------------------------
  * Menu
@@ -82,6 +193,7 @@ type MenuRootContextValue = {
   isUsingKeyboardRef: React.RefObject<boolean>;
   dir: Direction;
   modal: boolean;
+  keyboard: ResolvedMenuKeyboardConfig;
 };
 
 const [MenuRootProvider, useMenuRootContext] = createMenuContext<MenuRootContextValue>(MENU_NAME);
@@ -92,15 +204,30 @@ interface MenuProps {
   onOpenChange?: { bivarianceHack(open: boolean): void }['bivarianceHack'] | undefined;
   dir?: Direction | undefined;
   modal?: boolean | undefined;
+  /**
+   * Single configuration for key bindings and hover timing shared by the whole
+   * menu tree (including nested submenus). Defaults preserve the standard
+   * arrow / Enter / Space behavior and 100ms / 300ms hover timings.
+   */
+  keyboard?: MenuKeyboardConfig | undefined;
 }
 
 const Menu: React.FC<MenuProps> = (props: ScopedProps<MenuProps>) => {
-  const { __scopeMenu, open = false, children, dir, onOpenChange, modal = true } = props;
+  const {
+    __scopeMenu,
+    open = false,
+    children,
+    dir,
+    onOpenChange,
+    modal = true,
+    keyboard: keyboardConfig,
+  } = props;
   const popperScope = usePopperScope(__scopeMenu);
   const [content, setContent] = React.useState<MenuContentElement | null>(null);
   const isUsingKeyboardRef = React.useRef(false);
   const handleOpenChange = useCallbackRef(onOpenChange);
   const direction = useDirection(dir);
+  const keyboard = resolveMenuKeyboardConfig(keyboardConfig, direction);
 
   React.useEffect(() => {
     // Capture phase ensures we set the boolean before any side effects execute
@@ -147,6 +274,7 @@ const Menu: React.FC<MenuProps> = (props: ScopedProps<MenuProps>) => {
           isUsingKeyboardRef={isUsingKeyboardRef}
           dir={direction}
           modal={modal}
+          keyboard={keyboard}
         >
           {children}
         </MenuRootProvider>
@@ -220,6 +348,7 @@ type MenuContentContextValue = {
   onItemEnter(event: React.PointerEvent): void;
   onItemLeave(event: React.PointerEvent): void;
   onTriggerLeave(event: React.PointerEvent): void;
+  isPointerMovingToSubmenu(event: React.PointerEvent): boolean;
   searchRef: React.RefObject<string>;
   pointerGraceTimerRef: React.MutableRefObject<number>;
   onPointerGraceIntentChange(intent: GraceIntent | null): void;
@@ -517,6 +646,7 @@ const MenuContentImpl = /* @__PURE__ */ React.forwardRef<
           },
           [isPointerMovingToSubmenu],
         )}
+        isPointerMovingToSubmenu={isPointerMovingToSubmenu}
         pointerGraceTimerRef={pointerGraceTimerRef}
         onPointerGraceIntentChange={React.useCallback((intent) => {
           pointerGraceIntentRef.current = intent;
@@ -551,6 +681,7 @@ const MenuContentImpl = /* @__PURE__ */ React.forwardRef<
                   dir={rootContext.dir}
                   orientation="vertical"
                   loop={loop}
+                  keyMap={toRovingFocusKeyMap(rootContext.keyboard)}
                   currentTabStopId={currentItemId}
                   onCurrentTabStopIdChange={setCurrentItemId}
                   onEntryFocus={composeEventHandlers(onEntryFocus, (event) => {
@@ -581,16 +712,32 @@ const MenuContentImpl = /* @__PURE__ */ React.forwardRef<
                         // menus should not be navigated using tab key so we
                         // prevent it
                         if (event.key === 'Tab') event.preventDefault();
-                        if (!isModifierKey && isCharacterKey) handleTypeaheadSearch(event.key);
+                        // Keys bound to the shared configuration drive navigation/actions; they
+                        // must not also be fed to the typeahead buffer (eg. `j` as next item).
+                        if (
+                          !isModifierKey &&
+                          isCharacterKey &&
+                          !isBoundMenuKey(event.key, rootContext.keyboard)
+                        ) {
+                          handleTypeaheadSearch(event.key);
+                        }
                       }
                       // focus first/last item based on key pressed
                       const content = contentRef.current;
                       if (event.target !== content) return;
-                      if (!FIRST_LAST_KEYS.includes(event.key)) return;
+                      const firstKeys = [
+                        ...rootContext.keyboard.firstKeys,
+                        ...rootContext.keyboard.nextKeys,
+                      ];
+                      const lastKeys = [
+                        ...rootContext.keyboard.lastKeys,
+                        ...rootContext.keyboard.prevKeys,
+                      ];
+                      if (![...firstKeys, ...lastKeys].includes(event.key)) return;
                       event.preventDefault();
                       const items = getItems().filter((item) => !item.disabled);
                       const candidateNodes = items.map((item) => item.ref.current!);
-                      if (LAST_KEYS.includes(event.key)) candidateNodes.reverse();
+                      if (lastKeys.includes(event.key)) candidateNodes.reverse();
                       focusFirst(candidateNodes);
                     })}
                     onBlur={composeEventHandlers(props.onBlur, (event) => {
@@ -723,7 +870,7 @@ const MenuItem = /* @__PURE__ */ React.forwardRef<MenuItemElement, MenuItemProps
             return;
           }
 
-          if (SELECTION_KEYS.includes(event.key)) {
+          if (rootContext.keyboard.selectKeys.includes(event.key)) {
             event.currentTarget.click();
             /**
              * We prevent default browser behaviour for selection keys as they should trigger
@@ -1080,16 +1227,45 @@ const MenuSubTrigger = /* @__PURE__ */ React.forwardRef<MenuSubTriggerElement, M
     const rootContext = useMenuRootContext(SUB_TRIGGER_NAME, props.__scopeMenu);
     const subContext = useMenuSubContext(SUB_TRIGGER_NAME, props.__scopeMenu);
     const contentContext = useMenuContentContext(SUB_TRIGGER_NAME, props.__scopeMenu);
+    const keyboard = rootContext.keyboard;
     const openTimerRef = React.useRef<number | null>(null);
-    const { pointerGraceTimerRef, onPointerGraceIntentChange } = contentContext;
+    const isPendingRevocableRef = React.useRef(false);
+    const awayMoveListenerRef = React.useRef<((event: PointerEvent) => void) | null>(null);
+    const { pointerGraceTimerRef, onPointerGraceIntentChange, isPointerMovingToSubmenu } =
+      contentContext;
     const scope = { __scopeMenu: props.__scopeMenu };
 
     const clearOpenTimer = React.useCallback(() => {
-      if (openTimerRef.current) window.clearTimeout(openTimerRef.current);
+      if (openTimerRef.current !== null) {
+        window.clearTimeout(openTimerRef.current);
+      }
       openTimerRef.current = null;
     }, []);
 
-    React.useEffect(() => clearOpenTimer, [clearOpenTimer]);
+    const detachAwayMoveListener = React.useCallback(() => {
+      if (awayMoveListenerRef.current) {
+        document.removeEventListener('pointermove', awayMoveListenerRef.current);
+        awayMoveListenerRef.current = null;
+      }
+    }, []);
+
+    // Leaving the trigger turns the pending hover-open into a revocable one rather
+    // than clearing it outright. This is the single revocation path for that
+    // pending trigger (pointer moves away from the grace corridor, grace expiry,
+    // or unmount).
+    const cancelPendingOpen = React.useCallback(() => {
+      isPendingRevocableRef.current = false;
+      clearOpenTimer();
+      detachAwayMoveListener();
+    }, [clearOpenTimer, detachAwayMoveListener]);
+
+    React.useEffect(
+      () => () => {
+        clearOpenTimer();
+        detachAwayMoveListener();
+      },
+      [clearOpenTimer, detachAwayMoveListener],
+    );
 
     React.useEffect(() => {
       const pointerGraceTimer = pointerGraceTimerRef.current;
@@ -1098,6 +1274,65 @@ const MenuSubTrigger = /* @__PURE__ */ React.forwardRef<MenuSubTriggerElement, M
         onPointerGraceIntentChange(null);
       };
     }, [pointerGraceTimerRef, onPointerGraceIntentChange]);
+
+    const attachAwayMoveListener = React.useCallback(() => {
+      if (awayMoveListenerRef.current) return;
+      const handlePointerMoveAway = (nativeEvent: PointerEvent) => {
+        const movingToSubmenu = isPointerMovingToSubmenu(
+          nativeEvent as unknown as React.PointerEvent,
+        );
+        if (!movingToSubmenu) cancelPendingOpen();
+      };
+      awayMoveListenerRef.current = handlePointerMoveAway;
+      document.addEventListener('pointermove', handlePointerMoveAway);
+    }, [isPointerMovingToSubmenu, cancelPendingOpen]);
+
+    const resolveGraceIntent = (event: React.PointerEvent): GraceIntent => {
+      const contentRect = context.content?.getBoundingClientRect();
+      const mountedSide = context.content?.dataset.side as Side | undefined;
+      const side: Side = mountedSide ?? (rootContext.dir === Direction.RTL ? 'left' : 'right');
+
+      if (contentRect && (contentRect.width !== 0 || contentRect.height !== 0)) {
+        // TODO: make sure to update this when we change positioning logic
+        const rightSide = side === 'right';
+        const bleed = rightSide ? -5 : +5;
+        const contentNearEdge = contentRect[rightSide ? 'left' : 'right'];
+        const contentFarEdge = contentRect[rightSide ? 'right' : 'left'];
+        return {
+          area: [
+            // Apply a bleed on clientX to ensure that our exit point is
+            // consistently within polygon bounds
+            { x: event.clientX + bleed, y: event.clientY },
+            { x: contentNearEdge, y: contentRect.top },
+            { x: contentFarEdge, y: contentRect.top },
+            { x: contentFarEdge, y: contentRect.bottom },
+            { x: contentNearEdge, y: contentRect.bottom },
+          ],
+          side,
+        };
+      }
+
+      // The submenu has not mounted yet because its hover-open wait is still
+      // pending. Predict the corridor it will appear in from the trigger's own
+      // rectangle so a diagonal move into the future submenu stays recognized.
+      const triggerRect = event.currentTarget.getBoundingClientRect();
+      const rightSide = side === 'right';
+      const nearEdge = rightSide ? triggerRect.right : triggerRect.left;
+      const farEdge = rightSide
+        ? nearEdge + PREDICTED_SUBMENU_CORRIDOR_WIDTH
+        : nearEdge - PREDICTED_SUBMENU_CORRIDOR_WIDTH;
+      const verticalSlack = 24;
+      return {
+        area: [
+          { x: event.clientX, y: event.clientY },
+          { x: nearEdge, y: triggerRect.top - verticalSlack },
+          { x: farEdge, y: triggerRect.top - verticalSlack },
+          { x: farEdge, y: triggerRect.bottom + verticalSlack },
+          { x: nearEdge, y: triggerRect.bottom + verticalSlack },
+        ],
+        side,
+      };
+    };
 
     const composedRefs = useComposedRefs(forwardedRef, subContext.onTriggerChange);
 
@@ -1129,54 +1364,62 @@ const MenuSubTrigger = /* @__PURE__ */ React.forwardRef<MenuSubTriggerElement, M
             whenMouse((event) => {
               contentContext.onItemEnter(event);
               if (event.defaultPrevented) return;
-              if (!props.disabled && !context.open && !openTimerRef.current) {
+              if (props.disabled || context.open) return;
+              // Moving back onto the trigger voids any leave revocation.
+              isPendingRevocableRef.current = false;
+              detachAwayMoveListener();
+              if (!openTimerRef.current) {
                 contentContext.onPointerGraceIntentChange(null);
                 openTimerRef.current = window.setTimeout(() => {
+                  openTimerRef.current = null;
+                  isPendingRevocableRef.current = false;
+                  detachAwayMoveListener();
                   context.onOpenChange(true);
-                  clearOpenTimer();
-                }, 100);
+                }, keyboard.hoverOpenDelay);
               }
             }),
           )}
           onPointerLeave={composeEventHandlers(
             props.onPointerLeave,
             whenMouse((event) => {
-              clearOpenTimer();
+              const intent = resolveGraceIntent(event);
+              contentContext.onPointerGraceIntentChange(intent);
 
-              const contentRect = context.content?.getBoundingClientRect();
-              if (contentRect) {
-                // TODO: make sure to update this when we change positioning logic
-                const side = context.content?.dataset.side as Side;
-                const rightSide = side === 'right';
-                const bleed = rightSide ? -5 : +5;
-                const contentNearEdge = contentRect[rightSide ? 'left' : 'right'];
-                const contentFarEdge = contentRect[rightSide ? 'right' : 'left'];
+              const hasPendingOpen = openTimerRef.current !== null;
+              // The grace window guarding a still-pending open must not expire before
+              // the configured expand wait; otherwise a 400ms hover delay would be
+              // revoked by a shorter (eg. 300ms) leave grace.
+              const graceDelay = hasPendingOpen
+                ? Math.max(keyboard.pointerGraceDelay, keyboard.hoverOpenDelay)
+                : keyboard.pointerGraceDelay;
 
-                contentContext.onPointerGraceIntentChange({
-                  area: [
-                    // Apply a bleed on clientX to ensure that our exit point is
-                    // consistently within polygon bounds
-                    { x: event.clientX + bleed, y: event.clientY },
-                    { x: contentNearEdge, y: contentRect.top },
-                    { x: contentFarEdge, y: contentRect.top },
-                    { x: contentFarEdge, y: contentRect.bottom },
-                    { x: contentNearEdge, y: contentRect.bottom },
-                  ],
-                  side,
-                });
-
-                window.clearTimeout(pointerGraceTimerRef.current);
-                pointerGraceTimerRef.current = window.setTimeout(
-                  () => contentContext.onPointerGraceIntentChange(null),
-                  300,
-                );
-              } else {
-                contentContext.onTriggerLeave(event);
-                if (event.defaultPrevented) return;
-
-                // There's 100ms where the user may leave an item before the submenu was opened.
+              window.clearTimeout(pointerGraceTimerRef.current);
+              pointerGraceTimerRef.current = window.setTimeout(() => {
                 contentContext.onPointerGraceIntentChange(null);
+                if (isPendingRevocableRef.current) cancelPendingOpen();
+              }, graceDelay);
+
+              if (hasPendingOpen) {
+                // Leaving the trigger only converts the pending hover-open into a
+                // revocable state; the open timer itself keeps running. The leave
+                // position (and later moves through the corridor) decide whether the
+                // pending trigger fires or is revoked.
+                isPendingRevocableRef.current = true;
+                contentContext.onTriggerLeave(event);
+                if (event.defaultPrevented) {
+                  attachAwayMoveListener();
+                } else {
+                  cancelPendingOpen();
+                }
+                return;
               }
+
+              contentContext.onTriggerLeave(event);
+              if (event.defaultPrevented) return;
+
+              // There's a short window where the user may leave an item before the
+              // submenu was opened.
+              contentContext.onPointerGraceIntentChange(null);
             }),
           )}
           onKeyDown={composeEventHandlers(props.onKeyDown, (event) => {
@@ -1193,7 +1436,7 @@ const MenuSubTrigger = /* @__PURE__ */ React.forwardRef<MenuSubTriggerElement, M
               return;
             }
 
-            if (SUB_OPEN_KEYS[rootContext.dir].includes(event.key)) {
+            if (keyboard.openSubmenuKeys.includes(event.key)) {
               context.onOpenChange(true);
               // The trigger may hold focus if opened via pointer interaction
               // so we ensure content is given focus again when switching to keyboard.
@@ -1278,7 +1521,7 @@ const MenuSubContent = /* @__PURE__ */ React.forwardRef<MenuSubContentElement, M
               onKeyDown={composeEventHandlers(props.onKeyDown, (event) => {
                 // Submenu key events bubble through portals. We only care about keys in this menu.
                 const isKeyDownInside = event.currentTarget.contains(event.target as HTMLElement);
-                const isCloseKey = SUB_CLOSE_KEYS[rootContext.dir].includes(event.key);
+                const isCloseKey = rootContext.keyboard.closeSubmenuKeys.includes(event.key);
                 if (isKeyDownInside && isCloseKey) {
                   context.onOpenChange(false);
                   // We focus manually because we prevented it in `onCloseAutoFocus`
