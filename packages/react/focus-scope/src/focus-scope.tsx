@@ -164,7 +164,7 @@ const FocusScope = /* @__PURE__ */ React.forwardRef<FocusScopeElement, FocusScop
 
     React.useEffect(() => {
       if (container) {
-        focusScopesStack.add(focusScope);
+        focusScopesStack.add(focusScope, container);
         const previouslyFocusedElement = document.activeElement as HTMLElement | null;
         const hasFocusedCandidate = container.contains(previouslyFocusedElement);
 
@@ -193,7 +193,9 @@ const FocusScope = /* @__PURE__ */ React.forwardRef<FocusScopeElement, FocusScop
             container.addEventListener(AUTOFOCUS_ON_UNMOUNT, onUnmountAutoFocus);
             container.dispatchEvent(unmountEvent);
             if (!unmountEvent.defaultPrevented) {
-              focus(previouslyFocusedElement ?? ownerDocument.body, { select: true });
+              focus(getFocusRestoreTarget(previouslyFocusedElement, ownerDocument), {
+                select: true,
+              });
             }
             // we need to remove the listener after we `dispatchEvent`
             container.removeEventListener(AUTOFOCUS_ON_UNMOUNT, onUnmountAutoFocus);
@@ -439,38 +441,70 @@ function focus(element?: FocusableTarget | null, { select = false } = {}) {
  * -----------------------------------------------------------------------------------------------*/
 
 type FocusScopeAPI = { paused: boolean; pause(): void; resume(): void };
+interface FocusScopeStackEntry {
+  focusScope: FocusScopeAPI;
+  container: HTMLElement;
+}
 const focusScopesStack = createFocusScopesStack();
 
 function createFocusScopesStack() {
   /** A stack of focus scopes, with the active one at the top */
-  let stack: FocusScopeAPI[] = [];
+  let stack: FocusScopeStackEntry[] = [];
 
   return {
-    add(focusScope: FocusScopeAPI) {
+    add(focusScope: FocusScopeAPI, container: HTMLElement) {
       // pause the currently active focus scope (at the top of the stack)
-      const activeFocusScope = stack[0];
-      if (focusScope !== activeFocusScope) {
-        activeFocusScope?.pause();
+      const activeEntry = stack[0];
+      if (focusScope !== activeEntry?.focusScope) {
+        activeEntry?.focusScope.pause();
       }
       // remove in case it already exists (because we'll re-add it at the top of the stack)
-      stack = arrayRemove(stack, focusScope);
-      stack.unshift(focusScope);
+      stack = arrayRemove(stack, (entry) => entry.focusScope === focusScope);
+      stack.unshift({ focusScope, container });
     },
 
     remove(focusScope: FocusScopeAPI) {
-      stack = arrayRemove(stack, focusScope);
-      stack[0]?.resume();
+      stack = arrayRemove(stack, (entry) => entry.focusScope === focusScope);
+      stack[0]?.focusScope.resume();
+    },
+
+    /**
+     * Returns the container of the topmost scope whose node is still attached
+     * to the document. Scopes waiting on their unmount timer may already be
+     * detached and are skipped.
+     */
+    getTopmostContainer(): HTMLElement | null {
+      return stack.find((entry) => entry.container.isConnected)?.container ?? null;
     },
   };
 }
 
-function arrayRemove<T>(array: T[], item: T) {
+function arrayRemove<T>(array: T[], predicate: (item: T) => boolean) {
   const updatedArray = [...array];
-  const index = updatedArray.indexOf(item);
+  const index = updatedArray.findIndex(predicate);
   if (index !== -1) {
     updatedArray.splice(index, 1);
   }
   return updatedArray;
+}
+
+/**
+ * Resolves the element focus should return to when a scope unmounts.
+ *
+ * The element that was focused before the scope mounted (typically its trigger)
+ * can be removed from the document when several layered scopes tear down in the
+ * same interaction; focusing a detached node leaves focus on `body`. We only
+ * restore to the captured element while it is still connected, otherwise we
+ * hand focus to the topmost scope container that is still live.
+ */
+function getFocusRestoreTarget(
+  previouslyFocusedElement: HTMLElement | null,
+  ownerDocument: Document,
+): FocusableTarget {
+  if (previouslyFocusedElement && previouslyFocusedElement.isConnected) {
+    return previouslyFocusedElement;
+  }
+  return focusScopesStack.getTopmostContainer() ?? ownerDocument.body;
 }
 
 function removeLinks(items: HTMLElement[]) {

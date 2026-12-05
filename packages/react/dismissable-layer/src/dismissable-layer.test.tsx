@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { createPortal } from 'react-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { assertStableComposedRef } from '@repo/test-utils/ref-stability';
 import * as DismissableLayer from './dismissable-layer';
@@ -815,3 +816,199 @@ function cleanupLayer() {
   // A layer that disables outside pointer events sets this on the `body`.
   document.body.style.pointerEvents = '';
 }
+
+describe('DismissableLayer stacking and body lock', () => {
+  afterEach(() => {
+    cleanup();
+    document.body.style.pointerEvents = '';
+    vi.restoreAllMocks();
+  });
+
+  // Regression test for nested Dialog/Popover stacks mounted in the same frame:
+  // child effects register the inner layer first, so the registry's insertion
+  // order is reversed relative to stacking. The outside click must reach only
+  // the topmost (inner) layer and never dismiss the outer one.
+  it('dismisses only the topmost nested layer on an outside pointer down', async () => {
+    const onOuterDismiss = vi.fn();
+    const onInnerDismiss = vi.fn();
+
+    render(
+      <>
+        <DismissableLayer.Root disableOutsidePointerEvents onDismiss={onOuterDismiss}>
+          <button type="button">outer inside</button>
+          <DismissableLayer.Root disableOutsidePointerEvents onDismiss={onInnerDismiss}>
+            <button type="button">inner inside</button>
+          </DismissableLayer.Root>
+        </DismissableLayer.Root>
+        <button type="button">outside</button>
+      </>,
+    );
+    await waitForDocumentPointerDownListener();
+
+    fireEvent.pointerDown(screen.getByText('outside'), { pointerType: 'mouse' });
+
+    expect(onInnerDismiss).toHaveBeenCalledTimes(1);
+    expect(onOuterDismiss).not.toHaveBeenCalled();
+  });
+
+  // Portalled layers are disjoint DOM siblings (like Dialog.Content and
+  // Popover.Content under `document.body`). Even when the top layer's effect
+  // registers first because it is a React descendant, document order resolves
+  // the correct topmost layer.
+  it('dismisses only the topmost portalled layer despite inverted registration order', async () => {
+    const onBottomDismiss = vi.fn();
+    const onTopDismiss = vi.fn();
+    const renderContainer = document.createElement('div');
+    const portalContainer = document.createElement('div');
+    // Document order must place the bottom layer before the portalled top
+    // layer (the same order portals get appended in a real Dialog/Popover).
+    document.body.appendChild(renderContainer);
+    document.body.appendChild(portalContainer);
+
+    const rendered = render(
+      <>
+        <DismissableLayer.Root disableOutsidePointerEvents onDismiss={onBottomDismiss}>
+          <button type="button">bottom inside</button>
+          {createPortal(
+            <DismissableLayer.Root disableOutsidePointerEvents onDismiss={onTopDismiss}>
+              <button type="button">top inside</button>
+            </DismissableLayer.Root>,
+            portalContainer,
+          )}
+        </DismissableLayer.Root>
+        <button type="button">outside</button>
+      </>,
+      { container: renderContainer },
+    );
+    await waitForDocumentPointerDownListener();
+
+    fireEvent.pointerDown(screen.getByText('outside'), { pointerType: 'mouse' });
+
+    expect(onTopDismiss).toHaveBeenCalledTimes(1);
+    expect(onBottomDismiss).not.toHaveBeenCalled();
+
+    rendered.unmount();
+    renderContainer.remove();
+    portalContainer.remove();
+  });
+
+  it('keeps the outer layer dismissible by Escape only for the topmost layer', async () => {
+    const onOuterDismiss = vi.fn();
+    const onInnerDismiss = vi.fn();
+
+    render(
+      <DismissableLayer.Root onDismiss={onOuterDismiss}>
+        <DismissableLayer.Root onDismiss={onInnerDismiss}>
+          <button type="button">inner inside</button>
+        </DismissableLayer.Root>
+      </DismissableLayer.Root>,
+    );
+    await waitForDocumentPointerDownListener();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    expect(onInnerDismiss).toHaveBeenCalledTimes(1);
+    expect(onOuterDismiss).not.toHaveBeenCalled();
+  });
+
+  it('counts body pointer-events locks and restores the original value at zero', async () => {
+    document.body.style.pointerEvents = 'auto';
+    const onLayerADismiss = vi.fn();
+    const onLayerBDismiss = vi.fn();
+
+    const rendered = render(
+      <>
+        <DismissableLayer.Root disableOutsidePointerEvents onDismiss={onLayerADismiss}>
+          <button type="button">layer a</button>
+        </DismissableLayer.Root>
+        <DismissableLayer.Root disableOutsidePointerEvents onDismiss={onLayerBDismiss}>
+          <button type="button">layer b</button>
+        </DismissableLayer.Root>
+      </>,
+    );
+    await waitForDocumentPointerDownListener();
+
+    expect(document.body.style.pointerEvents).toBe('none');
+
+    // Removing one overlapping lock must not restore the body while the other
+    // layer still disables outside pointer events.
+    rendered.rerender(
+      <DismissableLayer.Root disableOutsidePointerEvents onDismiss={onLayerADismiss}>
+        <button type="button">layer a</button>
+      </DismissableLayer.Root>,
+    );
+    await waitForDocumentPointerDownListener();
+
+    expect(document.body.style.pointerEvents).toBe('none');
+
+    rendered.unmount();
+
+    expect(document.body.style.pointerEvents).toBe('auto');
+  });
+
+  it('does not capture the disabled body value as the original when locks overlap in one frame', async () => {
+    document.body.style.pointerEvents = '';
+    const onDismiss = vi.fn();
+
+    function Harness({ showSecond }: { showSecond: boolean }) {
+      return (
+        <>
+          <DismissableLayer.Root disableOutsidePointerEvents onDismiss={onDismiss}>
+            <button type="button">first</button>
+            {showSecond && (
+              <DismissableLayer.Root disableOutsidePointerEvents onDismiss={onDismiss}>
+                <button type="button">second</button>
+              </DismissableLayer.Root>
+            )}
+          </DismissableLayer.Root>
+        </>
+      );
+    }
+
+    const rendered = render(<Harness showSecond={false} />);
+    await waitForDocumentPointerDownListener();
+    expect(document.body.style.pointerEvents).toBe('none');
+
+    // Mount the nested second layer in the same act; its effect registers
+    // first (child-first) while the first lock is already active.
+    await act(async () => {
+      rendered.rerender(<Harness showSecond />);
+    });
+    await waitForDocumentPointerDownListener();
+    expect(document.body.style.pointerEvents).toBe('none');
+
+    rendered.unmount();
+
+    // Every lock released: the pre-lock value (`''`) is restored, not `none`.
+    expect(document.body.style.pointerEvents).toBe('');
+  });
+
+  it('restores the body value when disableOutsidePointerEvents flips back to false', async () => {
+    document.body.style.pointerEvents = '';
+
+    function Harness({ disabled }: { disabled: boolean }) {
+      return (
+        <DismissableLayer.Root disableOutsidePointerEvents={disabled} onDismiss={() => {}}>
+          <button type="button">layer</button>
+        </DismissableLayer.Root>
+      );
+    }
+
+    const rendered = render(<Harness disabled />);
+    await waitForDocumentPointerDownListener();
+    expect(document.body.style.pointerEvents).toBe('none');
+
+    await act(async () => {
+      rendered.rerender(<Harness disabled={false} />);
+    });
+    expect(document.body.style.pointerEvents).toBe('');
+
+    await act(async () => {
+      rendered.rerender(<Harness disabled />);
+    });
+    expect(document.body.style.pointerEvents).toBe('none');
+
+    rendered.unmount();
+    expect(document.body.style.pointerEvents).toBe('');
+  });
+});

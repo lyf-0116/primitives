@@ -405,3 +405,90 @@ describe('FocusScope.Root', () => {
     expect(onClick).toHaveBeenCalled();
   });
 });
+
+describe('FocusScope focus restoration', () => {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+  });
+
+  it('restores focus to the previously focused element while it stays connected', () => {
+    vi.useFakeTimers();
+    const trigger = document.createElement('button');
+    trigger.type = 'button';
+    trigger.textContent = 'trigger';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const rendered = render(
+      <FocusScope.Root trapped>
+        <TestField label={INNER_NAME_INPUT_LABEL} />
+      </FocusScope.Root>,
+    );
+    expect(rendered.getByLabelText(INNER_NAME_INPUT_LABEL)).toHaveFocus();
+
+    rendered.unmount();
+    vi.runAllTimers();
+
+    expect(trigger).toHaveFocus();
+    trigger.remove();
+  });
+
+  it('falls back to the topmost live scope container when the previous target is removed', () => {
+    vi.useFakeTimers();
+
+    const outer = render(
+      <FocusScope.Root data-testid="outer-scope">
+        <button type="button">outer button</button>
+      </FocusScope.Root>,
+    );
+    const outerContainer = outer.getByTestId('outer-scope');
+
+    // The element focused before the inner scope mounted (eg. a trigger that
+    // lives inside a layer torn down together with the inner scope).
+    const previousTarget = document.createElement('button');
+    previousTarget.type = 'button';
+    document.body.appendChild(previousTarget);
+    previousTarget.focus();
+    expect(previousTarget).toHaveFocus();
+
+    const inner = render(
+      <FocusScope.Root trapped data-testid="inner-scope">
+        <TestField label={INNER_EMAIL_INPUT_LABEL} />
+      </FocusScope.Root>,
+    );
+    expect(inner.getByLabelText(INNER_EMAIL_INPUT_LABEL)).toHaveFocus();
+
+    // The previous target's subtree is removed during the layered teardown.
+    previousTarget.remove();
+
+    inner.unmount();
+    vi.runAllTimers();
+
+    expect(outerContainer).toHaveFocus();
+
+    outer.unmount();
+    vi.runAllTimers();
+  });
+
+  it('returns focus to the body when the previous target and every scope are gone', () => {
+    vi.useFakeTimers();
+    const previousTarget = document.createElement('button');
+    previousTarget.type = 'button';
+    document.body.appendChild(previousTarget);
+    previousTarget.focus();
+
+    const rendered = render(
+      <FocusScope.Root>
+        <TestField label={INNER_NAME_INPUT_LABEL} />
+      </FocusScope.Root>,
+    );
+    expect(rendered.getByLabelText(INNER_NAME_INPUT_LABEL)).toHaveFocus();
+
+    previousTarget.remove();
+    rendered.unmount();
+    vi.runAllTimers();
+
+    expect(document.activeElement).toBe(document.body);
+  });
+});

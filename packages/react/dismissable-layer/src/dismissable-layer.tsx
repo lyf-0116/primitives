@@ -11,7 +11,45 @@ const CONTEXT_UPDATE = 'dismissableLayer.update';
 const POINTER_DOWN_OUTSIDE = 'dismissableLayer.pointerDownOutside';
 const FOCUS_OUTSIDE = 'dismissableLayer.focusOutside';
 
-let originalBodyPointerEvents: string;
+/* -------------------------------------------------------------------------------------------------
+ * Body pointer-events lock
+ * -----------------------------------------------------------------------------------------------*/
+
+interface BodyPointerEventsLock {
+  count: number;
+  originalPointerEvents: string;
+}
+
+// The body `pointer-events` override is shared by every modal layer in a
+// document. Track the lock per `Document` with a reference count so overlapping
+// layers (including layers mounted or toggled in the same frame) never overwrite
+// the saved original with the `none` value an earlier lock already applied.
+const bodyPointerEventsLocks = new WeakMap<Document, BodyPointerEventsLock>();
+
+function acquireBodyPointerEventsLock(ownerDocument: Document) {
+  let lock = bodyPointerEventsLocks.get(ownerDocument);
+  if (lock === undefined) {
+    lock = { count: 0, originalPointerEvents: ownerDocument.body.style.pointerEvents };
+    bodyPointerEventsLocks.set(ownerDocument, lock);
+  }
+  if (lock.count === 0) {
+    lock.originalPointerEvents = ownerDocument.body.style.pointerEvents;
+    ownerDocument.body.style.pointerEvents = 'none';
+  }
+  lock.count += 1;
+}
+
+function releaseBodyPointerEventsLock(ownerDocument: Document) {
+  const lock = bodyPointerEventsLocks.get(ownerDocument);
+  if (lock === undefined) {
+    return;
+  }
+  lock.count -= 1;
+  if (lock.count <= 0) {
+    ownerDocument.body.style.pointerEvents = lock.originalPointerEvents;
+    bodyPointerEventsLocks.delete(ownerDocument);
+  }
+}
 
 const DismissableLayerContext = React.createContext({
   layers: new Set<DismissableLayerElement>(),
@@ -102,6 +140,8 @@ const DismissableLayer = /* @__PURE__ */ React.forwardRef<
         ? layers.indexOf(highestLayerWithOutsidePointerEventsDisabled)
         : -1;
     const index = node ? layers.indexOf(node) : -1;
+    const topmostLayerNode = getTopmostLayerNode(layers);
+    const isTopmostLayer = node !== null && topmostLayerNode === node;
     // Apply the override before the effect disables `body` pointer-events so
     // the layer is never painted while inheriting `none`
     //
@@ -131,9 +171,14 @@ const DismissableLayer = /* @__PURE__ */ React.forwardRef<
             const isPointerDownOnBranch = [...context.branches].some((branch) =>
               branch.contains(target),
             );
-            return isPointerEventsEnabled && !isPointerDownOnBranch;
+            // Only the topmost layer in the stacking order owns an outside
+            // interaction. Every layer keeps its own document listener (for
+            // deferral/interception bookkeeping), but lower layers decline to
+            // handle the event so a nested Dialog/Popover stack dismisses
+            // exactly the layer the user interacted with.
+            return isTopmostLayer && !isPointerDownOnBranch;
           },
-          [context.branches, isPointerEventsEnabled],
+          [context.branches, isTopmostLayer],
         ),
       },
     );
@@ -151,7 +196,7 @@ const DismissableLayer = /* @__PURE__ */ React.forwardRef<
       if (!event.defaultPrevented) onDismiss?.();
     }, ownerDocument);
 
-    const isHighestLayer = node ? index === layers.length - 1 : false;
+    const isHighestLayer = isTopmostLayer;
 
     // Stabilize via `useCallbackRef` rather than `useEffectEvent`: React's
     // native `useEffectEvent` returns a stale closure inside `forwardRef`
@@ -195,10 +240,7 @@ const DismissableLayer = /* @__PURE__ */ React.forwardRef<
     React.useEffect(() => {
       if (!node) return;
       if (disableOutsidePointerEvents) {
-        if (context.layersWithOutsidePointerEventsDisabled.size === 0) {
-          originalBodyPointerEvents = ownerDocument.body.style.pointerEvents;
-          ownerDocument.body.style.pointerEvents = 'none';
-        }
+        acquireBodyPointerEventsLock(ownerDocument);
         context.layersWithOutsidePointerEventsDisabled.add(node);
       }
       context.layers.add(node);
@@ -212,9 +254,7 @@ const DismissableLayer = /* @__PURE__ */ React.forwardRef<
         // See: https://github.com/radix-ui/primitives/issues/3645
         if (disableOutsidePointerEvents) {
           context.layersWithOutsidePointerEventsDisabled.delete(node);
-          if (context.layersWithOutsidePointerEventsDisabled.size === 0) {
-            ownerDocument.body.style.pointerEvents = originalBodyPointerEvents;
-          }
+          releaseBodyPointerEventsLock(ownerDocument);
         }
       };
     }, [node, ownerDocument, disableOutsidePointerEvents, context]);
@@ -574,6 +614,51 @@ function useFocusOutside(
 function dispatchUpdate() {
   const event = new CustomEvent(CONTEXT_UPDATE);
   document.dispatchEvent(event);
+}
+
+/**
+ * Returns the topmost layer in the current stacking order.
+ *
+ * Layers are added to the registry Set from effects, and React runs child
+ * effects before parent effects within the same commit, so a nested layer
+ * mounted in the same frame is inserted before its ancestor even though it
+ * stacks above it. The live DOM gives the reliable order: a layer nested
+ * inside another layer's subtree is above its ancestor, while disjoint layers
+ * (eg. portalled siblings under `document.body`) are ordered by document
+ * position.
+ */
+function getTopmostLayerNode(
+  layers: Array<DismissableLayerElement>,
+): DismissableLayerElement | null {
+  let topmostLayer: DismissableLayerElement | null = null;
+  for (const layer of layers) {
+    if (!layer.isConnected) {
+      continue;
+    }
+    if (topmostLayer === null || isLayerAbove(layer, topmostLayer)) {
+      topmostLayer = layer;
+    }
+  }
+  return topmostLayer;
+}
+
+function isLayerAbove(candidate: DismissableLayerElement, other: DismissableLayerElement): boolean {
+  if (candidate === other) {
+    return false;
+  }
+  // The candidate is nested inside the other layer: it is the top layer.
+  if (other.contains(candidate)) {
+    return true;
+  }
+  // The candidate contains the other layer: it is the ancestor/bottom layer.
+  if (candidate.contains(other)) {
+    return false;
+  }
+  // Disjoint layers (typically portalled): the node later in document order
+  // stacks on top. `DOCUMENT_POSITION_PRECEDING` is set on
+  // `candidate.compareDocumentPosition(other)` when `other` precedes
+  // `candidate`, meaning the candidate is the later node.
+  return (candidate.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_PRECEDING) !== 0;
 }
 
 function handleAndDispatchCustomEvent<E extends CustomEvent, OriginalEvent extends Event>(
